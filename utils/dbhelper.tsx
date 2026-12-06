@@ -159,23 +159,33 @@ export async function updateNote(
 
 export async function searchTextAllNotes(
     notegroup: string,
+    deleteKey: string,
     searchText: string,
     key: string,
     decrypt: (text: string, key: string) => string,
     callback: (noteList: Array<NoteItemType>) => void
 ): Promise<void> {
+    const needle = searchText.trim().toLowerCase();
+
     (await db).transaction((trans: Transaction) => {
         trans.executeSql(
-            'SELECT id, note_group, note_tag, updt, note_text from tbl_notes where note_group = ? order by id desc',
-            [notegroup],
+            // Same filter as retrieveAllNotes: only notes saved with the current encryption key.
+            'SELECT id, note_group, note_tag, updt, note_text from tbl_notes where note_group = ? and delete_key = ? order by id desc',
+            [notegroup, deleteKey],
             (tx: Transaction, results: ResultSet) => {
                 let noteList: Array<NoteItemType> = [];
 
                 if (results.rows.length > 0) {
                     for (let i = 0; i < results.rows.length; i++) {
-                        let decryptedText = decrypt(results.rows.item(i).note_text, key);
+                        let decryptedText = '';
+                        try {
+                            decryptedText = decrypt(results.rows.item(i).note_text, key);
+                        } catch (err) {
+                            // A note that cannot be decrypted must not abort the whole search.
+                            decryptedText = '';
+                        }
 
-                        if (decryptedText.toLowerCase().indexOf(searchText.toLowerCase()) > -1) {
+                        if (decryptedText.toLowerCase().indexOf(needle) > -1) {
                             noteList.push({
                                 id: results.rows.item(i).id,
                                 note_tag: results.rows.item(i).note_tag,
@@ -186,6 +196,10 @@ export async function searchTextAllNotes(
                 }
 
                 callback(noteList);
+            },
+            (tx: Transaction, error: any) => {
+                console.log('Error occurred: ', error);
+                callback([]);
             }
         );
     });

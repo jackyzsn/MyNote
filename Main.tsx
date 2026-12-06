@@ -23,6 +23,7 @@ type RouteParams = {
     itemid: string;
     notetag: string;
     backto: string;
+    searchtext?: string;
 };
 
 type RootStackParamList = {

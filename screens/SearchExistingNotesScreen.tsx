@@ -1,5 +1,6 @@
 import React, { useState, useContext, useEffect } from 'react';
-import { Dimensions, Alert } from 'react-native';
+import { Dimensions, Alert, Keyboard } from 'react-native';
+import { sha256 } from 'react-native-sha256';
 
 import {
     Checkbox, CheckboxIndicator, CheckboxIcon,
@@ -45,8 +46,41 @@ export function SearchExistingNotesScreen({ navigation }: SearchExistingNotesScr
     const [searchText, setSearchText] = useState<string>('');
     const [notelist, setNotelist] = useState<Note[]>([]);
     const [checkboxes, setCheckboxes] = useState<number[]>([]);
+    // The text the listed results were found with; empty until a search has run.
+    const [searchedText, setSearchedText] = useState<string>('');
 
     const toast = useToast();
+
+    const runSearch = () => {
+        const query = searchText.trim();
+        if (!query) {
+            return;
+        }
+        Keyboard.dismiss();
+        sha256(mynoteConfig.config.encryptionkey).then(hash => {
+            searchTextAllNotes(
+                mynoteConfig.config.notegroup,
+                hash,
+                query,
+                mynoteConfig.config.encryptionkey,
+                decrypt,
+                (list) => {
+                    setCheckboxes([]);
+                    setNotelist(list);
+                    setSearchedText(query);
+                }
+            );
+        });
+    };
+
+    const openNote = (item: Note) => {
+        navigation.navigate('NoteDetail', {
+            itemid: item.id,
+            notetag: item.note_tag,
+            backto: 'SearchExistingNotes',
+            searchtext: searchedText,
+        });
+    };
 
     useEffect(() => {
         changeScreen(ScreenType.SEARCH_NOTE);
@@ -216,6 +250,8 @@ export function SearchExistingNotesScreen({ navigation }: SearchExistingNotesScr
                             value={searchText}
                             placeholder={t('search_text')}
                             selectionColor={mynoteConfig.config.favColor}
+                            returnKeyType="search"
+                            onSubmitEditing={runSearch}
                             onChangeText={(text: string) => {
                                 setSearchText(text);
                             }} />
@@ -226,15 +262,7 @@ export function SearchExistingNotesScreen({ navigation }: SearchExistingNotesScr
                         bg="transparent"
                         opacity={!searchText || searchText.trim().length === 0 ? 0.5 : 1}
                         disabled={!searchText || searchText.trim().length === 0}
-                        onPress={() => {
-                            searchTextAllNotes(
-                                mynoteConfig.config.notegroup,
-                                searchText,
-                                mynoteConfig.config.encryptionkey,
-                                decrypt,
-                                setNotelist
-                            );
-                        }}
+                        onPress={runSearch}
                     >
                         <ButtonIcon as={Search} size="xs" color={mynoteConfig.config.favColor} />
                     </Button>
@@ -244,6 +272,11 @@ export function SearchExistingNotesScreen({ navigation }: SearchExistingNotesScr
             <Center justifyContent="flex-start" flex={1}>
                 <Box width={contentWidth}>
                     <Box w="100%">
+                        {searchedText !== '' && notelist.length === 0 && (
+                            <Text textAlign="center" mt="$4" color={theme.minor_text_color}>
+                                {t('search_not_found')}
+                            </Text>
+                        )}
                         <FlatList
                             data={notelist}
                             keyExtractor={(item: any) => item.id}
@@ -263,26 +296,14 @@ export function SearchExistingNotesScreen({ navigation }: SearchExistingNotesScr
                                             </CheckboxIndicator>
                                         </Checkbox>
                                         <Pressable
-                                            onPress={() => {
-                                                navigation.navigate('NoteDetail', {
-                                                    itemid: rec.item.id,
-                                                    notetag: rec.item.note_tag,
-                                                    backto: 'SearchExistingNotes',
-                                                });
-                                            }}>
+                                            onPress={() => openNote(rec.item)}>
                                             <VStack>
                                                 <Text color={theme.major_text_color}>{rec.item.note_tag}</Text>
                                                 <Text color={theme.major_text_color}>{rec.item.updt}</Text>
                                             </VStack>
                                         </Pressable>
                                         <Pressable
-                                            onPress={() => {
-                                                navigation.navigate('NoteDetail', {
-                                                    itemid: rec.item.id,
-                                                    notetag: rec.item.note_tag,
-                                                    backto: 'SearchExistingNotes',
-                                                });
-                                            }}>
+                                            onPress={() => openNote(rec.item)}>
                                             <Icon as={MoveRight} />
                                         </Pressable>
                                     </HStack>

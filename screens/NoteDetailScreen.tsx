@@ -1,5 +1,5 @@
-import React, { useState, useContext, useEffect } from 'react';
-import { Dimensions, Alert, Keyboard, Platform } from 'react-native';
+import React, { useState, useContext, useEffect, useMemo } from 'react';
+import { Dimensions, Alert, Keyboard } from 'react-native';
 import {
     Textarea, TextareaInput,
     Text,
@@ -16,23 +16,22 @@ import {
     ScrollView,
     Button, ButtonIcon,
 } from '@gluestack-ui/themed';
-import HighlightedText, { Highlight } from 'react-native-highlighter';
 import theme from '../resources/theme.json';
 import { useTranslation } from 'react-i18next';
 import { MynoteContext } from '../context/mynoteContext';
 import { MynoteContextType, ScreenType } from '../@types/mynote.d';
 import { encrypt, decrypt } from '../utils/crypto';
 import { retrieveNoteDetail, updateNote } from '../utils/dbhelper';
-import { ArrowLeft, CircleX, Pencil, PencilOff, Search, SquarePen } from 'lucide-react-native';
+import { ArrowLeft, ChevronDown, CircleX, Pencil, PencilOff, Search, SquarePen } from 'lucide-react-native';
 
 const deviceWidth = Dimensions.get('window').width;
-const deviceHeight = Dimensions.get('window').height;
 const contentWidth = deviceWidth - theme.content_margin;
 
 type RouteParams = {
     itemid: string;
     notetag: string;
     backto: string;
+    searchtext?: string;  // search to run as soon as the note opens
 };
 
 type NoteDetailScreenProps = {
@@ -45,6 +44,16 @@ type TextSelectionProps = {
     end?: number;
 }
 
+type TapMeasure = {
+    lineStart: number;  // offset of the tapped line within the note
+    text: string;       // visible text of the tapped line
+    clickX: number;     // tap position measured from the start of the line
+    fallback: number;   // rough offset to use if measuring does not complete
+};
+
+// Appended to every measured prefix so trailing spaces are counted in its width.
+const MEASURE_SENTINEL = '|';
+
 export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): JSX.Element {
     const { mynoteConfig, changeScreen } = useContext(MynoteContext) as MynoteContextType;
     const { t } = useTranslation();
@@ -53,13 +62,23 @@ export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): 
     const [detailUpdated, setDetailUpdated] = useState<boolean>(false);
     const [searchText, setSearchText] = useState<string>('');
     const [searchStartFrom, setSearchStartFrom] = useState<number>(0);
-    const { itemid, notetag, backto } = route.params;
+    const { itemid, notetag, backto, searchtext } = route.params;
     const [edit, setEdit] = useState<boolean>(false);
     const [toLocate, setToLocate] = useState<boolean>(false);
-    const [searchHit, setSearchHit] = useState<boolean>(false);
-    const [scrollViewRef, setScrollViewRef] = useState<any | null>(null);
+    // The query the current results belong to; empty when no search is active.
+    const [activeQuery, setActiveQuery] = useState<string>('');
+    const [currentMatch, setCurrentMatch] = useState<number>(0);
+    // Bumped on every search / next so the view scrolls even if the match index is unchanged.
+    const [jumpSeq, setJumpSeq] = useState<number>(0);
+    const [viewportHeight, setViewportHeight] = useState<number>(0);
+    const [contentHeight, setContentHeight] = useState<number>(0);
+    const scrollViewRef = React.useRef<any>(null);
     const [originalContent, setOriginalContent] = useState<string>('');
-    const [lines, setLines] = useState<Array<{ text: string; y: number; height: number; width: number }>>([]);
+    const [lines, setLines] = useState<Array<{ text: string; x: number; y: number; height: number; width: number }>>([]);
+    // A tapped line waiting for its character positions to be measured (see switchToEdit).
+    const [tapMeasure, setTapMeasure] = useState<TapMeasure | null>(null);
+    const tapWidthsRef = React.useRef<Array<number | undefined>>([]);
+    const tapTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
     const [textSelection, setTextSelection] = useState<TextSelectionProps | undefined>(undefined);
 
     const toast = useToast();
@@ -176,6 +195,15 @@ export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): 
                 setNotecontent(decryptedText);
                 setOriginalContent(decryptedText);
                 setUpdatable(true);
+
+                // Opened from "search in existing notes": show that search straight away.
+                const initialQuery = (searchtext || '').trim();
+                if (initialQuery) {
+                    setSearchText(initialQuery);
+                    setActiveQuery(initialQuery);
+                    setCurrentMatch(0);
+                    setJumpSeq(seq => seq + 1);
+                }
             } else {
                 setNotecontent(encryptedText);
                 setUpdatable(false);
@@ -280,115 +308,259 @@ export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): 
         textareaInputRef?.current?.focus();
     };
 
-    const searchTextArea = () => {
-        const inx = notecontent.toLowerCase().indexOf(searchText.trim().toLowerCase(), searchStartFrom);
-
-        if (inx > -1) {
-            setSearchStartFrom(inx + searchText.length);
-
-            setTextSelection({
-                start: inx,
-                end: inx + searchText.length,
-            });
-            textareaInputRef?.current?.focus();
-
-        } else {
-            setSearchStartFrom(0);
-            setTextSelection(undefined);
-            toast.show({
-                placement: 'top',
-                duration: theme.toast_delay_duration,
-                render: ({ id }) => {
-                    const toastId = 'end-toast-' + id;
-                    return (
-                        <Toast nativeID={toastId} action="attention" variant="solid" bgColor={theme.toast_fail_bg_color} >
-                            <VStack space="xs" w="80%" >
-                                <ToastTitle>{t('message')}</ToastTitle>
-                                <ToastDescription>
-                                    {t('end_of_search')}
-                                </ToastDescription>
-                            </VStack>
-                        </Toast>
-                    );
-                },
-            });
+    // Start offsets of every (non-overlapping, case-insensitive) occurrence of the active query.
+    const matches = useMemo(() => {
+        const result: number[] = [];
+        if (!activeQuery) {
+            return result;
         }
-    };
+        const haystack = notecontent.toLowerCase();
+        const needle = activeQuery.toLowerCase();
+        let inx = haystack.indexOf(needle);
+        while (inx > -1) {
+            result.push(inx);
+            inx = haystack.indexOf(needle, inx + needle.length);
+        }
+        return result;
+    }, [notecontent, activeQuery]);
 
-    const searchTextView = () => {
-        Keyboard.dismiss();
-        const inx = notecontent.toLowerCase().indexOf(searchText.trim().toLowerCase(), searchStartFrom);
-        if (inx > -1) {
-            setSearchHit(true);
+    const matchIndex = matches.length > 0 ? Math.min(currentMatch, matches.length - 1) : -1;
 
-            let firstOccurrencePosition = 0.0;
-
-            for (const line of lines) {
-                if (line.text.toLowerCase().includes(searchText.trim().toLowerCase())) {
-                    firstOccurrencePosition = line.y;
-                    break;
+    // Character offset in the note at which each rendered line starts.
+    const lineStartOffsets = (): number[] => {
+        const starts: number[] = [];
+        let cursor = 0;
+        for (const line of lines) {
+            if (!notecontent.startsWith(line.text, cursor)) {
+                const found = notecontent.indexOf(line.text, cursor);
+                if (found > -1) {
+                    cursor = found;
                 }
             }
+            starts.push(cursor);
+            cursor += line.text.length;
+        }
+        return starts;
+    };
 
-            const scrollToPosition =
-                Platform.OS === 'ios'
-                    ? firstOccurrencePosition - deviceHeight / 2
-                    : firstOccurrencePosition - deviceHeight;
-
-            if (scrollViewRef) {
-                scrollViewRef.scrollTo({
-                    x: 0,
-                    y: scrollToPosition > 0 ? scrollToPosition : 0.0,
-                    animated: true,
-                });
+    // Vertical centre of the rendered line that contains the given character offset.
+    const lineCenterForOffset = (offset: number): number | undefined => {
+        const starts = lineStartOffsets();
+        for (let i = 0; i < lines.length; i++) {
+            if (offset < starts[i] + lines[i].text.length) {
+                return lines[i].y + lines[i].height / 2;
             }
-        } else {
-            setSearchHit(false);
-            toast.show({
-                placement: 'top',
-                duration: theme.toast_delay_duration,
-                render: ({ id }) => {
-                    const toastId = 'end-toast-' + id;
-                    return (
-                        <Toast nativeID={toastId} action="attention" variant="solid" bgColor={theme.toast_fail_bg_color} >
-                            <VStack space="xs" w="80%" >
-                                <ToastTitle>{t('message')}</ToastTitle>
-                                <ToastDescription>
-                                    {t('end_of_search')}
-                                </ToastDescription>
-                            </VStack>
-                        </Toast>
-                    );
-                },
+        }
+        if (lines.length > 0) {
+            const last = lines[lines.length - 1];
+            return last.y + last.height / 2;
+        }
+        return undefined;
+    };
+
+    // View mode: bring the current occurrence to the middle of the screen.
+    useEffect(() => {
+        if (edit || matchIndex < 0 || !scrollViewRef.current || viewportHeight === 0) {
+            return;
+        }
+        const center = lineCenterForOffset(matches[matchIndex]);
+        if (center === undefined) {
+            return;
+        }
+        const maxScroll = Math.max(0, contentHeight - viewportHeight);
+        const target = Math.min(Math.max(0, center - viewportHeight / 2), maxScroll);
+        scrollViewRef.current.scrollTo({ x: 0, y: target, animated: true });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [jumpSeq, matchIndex, lines, viewportHeight, contentHeight, edit]);
+
+    const showNotFound = () => {
+        toast.show({
+            placement: 'top',
+            duration: theme.toast_delay_duration,
+            render: ({ id }) => {
+                const toastId = 'end-toast-' + id;
+                return (
+                    <Toast nativeID={toastId} action="attention" variant="solid" bgColor={theme.toast_fail_bg_color} >
+                        <VStack space="xs" w="80%" >
+                            <ToastTitle>{t('message')}</ToastTitle>
+                            <ToastDescription>
+                                {t('search_not_found')}
+                            </ToastDescription>
+                        </VStack>
+                    </Toast>
+                );
+            },
+        });
+    };
+
+    const goToMatch = (index: number, offsets: number[], query: string) => {
+        setCurrentMatch(index);
+        setJumpSeq(seq => seq + 1);
+        if (edit) {
+            setTextSelection({
+                start: offsets[index],
+                end: offsets[index] + query.length,
             });
+            textareaInputRef?.current?.focus();
         }
     };
 
-    const switchToEdit = (event: any) => {
-        const clickX = event.nativeEvent.locationX;
-        const clickY = event.nativeEvent.locationY;
-
-        let clickedRow = lines.findIndex(line => line.y < clickY && clickY <= line.y + line.height);
-        if (clickedRow === -1) {
-            clickedRow = lines.length - 1;
+    const runSearch = () => {
+        const query = searchText.trim();
+        if (!query) {
+            return;
         }
-
-        const row = lines[clickedRow].text;
-        const calculatedOffset = Math.ceil((row.length * clickX) / lines[clickedRow].width) - 1;
-        const rowX = calculatedOffset > row.length ? row.length : calculatedOffset;
-
-        let offset = 0;
-        for (let i = 0; i < clickedRow; i++) {
-            offset += lines[i].text.length;
+        if (query === activeQuery && matches.length > 0) {
+            // Searching the same text again behaves like "next".
+            nextMatch();
+            return;
         }
+        if (!edit) {
+            Keyboard.dismiss();
+        }
+        const haystack = notecontent.toLowerCase();
+        const needle = query.toLowerCase();
+        const offsets: number[] = [];
+        let inx = haystack.indexOf(needle);
+        while (inx > -1) {
+            offsets.push(inx);
+            inx = haystack.indexOf(needle, inx + needle.length);
+        }
+        setActiveQuery(query);
+        if (offsets.length > 0) {
+            goToMatch(0, offsets, query);
+        } else {
+            setCurrentMatch(0);
+            setTextSelection(undefined);
+            showNotFound();
+        }
+    };
 
-        offset += rowX;
+    const nextMatch = () => {
+        if (matches.length === 0) {
+            return;
+        }
+        // Past the last occurrence, start over from the first one.
+        goToMatch((matchIndex + 1) % matches.length, matches, activeQuery);
+    };
 
+    const clearSearch = () => {
+        setActiveQuery('');
+        setCurrentMatch(0);
+    };
+
+    const otherMatchColor = /^#[0-9a-fA-F]{6}$/.test(mynoteConfig.config.favColor)
+        ? mynoteConfig.config.favColor + '55'
+        : '#FFE08A';
+
+    // Note text split into plain and highlighted pieces; the current occurrence stands out.
+    const renderHighlightedContent = () => {
+        const parts: React.ReactNode[] = [];
+        let cursor = 0;
+        matches.forEach((start, i) => {
+            if (start > cursor) {
+                parts.push(notecontent.substring(cursor, start));
+            }
+            const end = start + activeQuery.length;
+            parts.push(
+                <Text
+                    key={'match-' + start}
+                    color={theme.major_text_color}
+                    bg={i === matchIndex ? mynoteConfig.config.favColor : otherMatchColor}>
+                    {notecontent.substring(start, end)}
+                </Text>
+            );
+            cursor = end;
+        });
+        if (cursor < notecontent.length) {
+            parts.push(notecontent.substring(cursor));
+        }
+        return parts;
+    };
+
+    const enterEditAt = (offset: number) => {
+        if (tapTimerRef.current) {
+            clearTimeout(tapTimerRef.current);
+            tapTimerRef.current = null;
+        }
+        setTapMeasure(null);
         setSearchText('');
-        setSearchStartFrom(offset);
+        clearSearch();
+        setSearchStartFrom(Math.max(0, Math.min(offset, notecontent.length)));
         setEdit(true);
         setToLocate(true);
     };
+
+    // Tapping the note in view mode switches to edit mode with the cursor at the tapped character.
+    const switchToEdit = (event: any) => {
+        if (lines.length === 0) {
+            enterEditAt(notecontent.length);
+            return;
+        }
+        const clickX = event.nativeEvent.locationX;
+        const clickY = event.nativeEvent.locationY;
+
+        const row = lines.findIndex(line => clickY < line.y + line.height);
+        if (row === -1) {
+            // Below the last line: put the cursor at the very end.
+            enterEditAt(notecontent.length);
+            return;
+        }
+
+        const line = lines[row];
+        const lineStart = lineStartOffsets()[row];
+        const text = line.text.replace(/[\r\n]+$/, '');
+        const x = clickX - (line.x || 0);
+
+        if (text.length === 0 || x <= 0) {
+            enterEditAt(lineStart);
+            return;
+        }
+        if (x >= line.width) {
+            enterEditAt(lineStart + text.length);
+            return;
+        }
+
+        // Characters have different widths, so measure where each one ends on this line
+        // (hidden render below) and pick the gap closest to the tap.
+        const fallback = lineStart + Math.round((text.length * x) / line.width);
+        tapWidthsRef.current = new Array(text.length + 1).fill(undefined);
+        if (tapTimerRef.current) {
+            clearTimeout(tapTimerRef.current);
+        }
+        tapTimerRef.current = setTimeout(() => enterEditAt(fallback), 600);
+        setTapMeasure({ lineStart, text, clickX: x, fallback });
+    };
+
+    const onTapPrefixMeasured = (index: number, width: number) => {
+        if (!tapMeasure) {
+            return;
+        }
+        const widths = tapWidthsRef.current;
+        widths[index] = width;
+        if (widths.some(w => w === undefined)) {
+            return;
+        }
+        const base = widths[0] as number;
+        let best = 0;
+        let bestDistance = Number.MAX_VALUE;
+        for (let i = 0; i < widths.length; i++) {
+            const distance = Math.abs((widths[i] as number) - base - tapMeasure.clickX);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                best = i;
+            }
+        }
+        enterEditAt(tapMeasure.lineStart + best);
+    };
+
+    useEffect(() => {
+        return () => {
+            if (tapTimerRef.current) {
+                clearTimeout(tapTimerRef.current);
+            }
+        };
+    }, []);
 
     const notetagFix = notetag.length > 20 ? notetag.substring(0, 12) + "..."  + notetag.substring(notetag.length - 5, notetag.length ) : notetag;
 
@@ -458,9 +630,14 @@ export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): 
                             value={searchText}
                             placeholder={t('search_text')}
                             selectionColor={mynoteConfig.config.favColor}
+                            returnKeyType="search"
+                            onSubmitEditing={runSearch}
                             onChangeText={(text: string) => {
                                 setSearchText(text);
                                 setSearchStartFrom(0);
+                                if (text.trim() !== activeQuery) {
+                                    clearSearch();
+                                }
                             }} />
                     </Input>
                     <Button w="15%"
@@ -469,43 +646,72 @@ export function NoteDetailScreen({ route, navigation }: NoteDetailScreenProps): 
                         bg="transparent"
                         opacity={!searchText || searchText.trim().length === 0 ? 0.5 : 1}
                         disabled={!searchText || searchText.trim().length === 0}
-                        onPress={() => {
-                            if (edit) {
-                                searchTextArea();
-                            } else {
-                                searchTextView();
-                            }
-                        }}
+                        onPress={runSearch}
                     >
                         <ButtonIcon as={Search} size="xs" color={mynoteConfig.config.favColor} />
                     </Button>
                 </HStack>
             </HStack>
             <Divider my="$2" bg="lightgrey" />
+            {activeQuery !== '' && (
+                <HStack px="$4" pb="$2" alignItems="center" justifyContent="flex-end" space="md">
+                    <Text size="sm" color={theme.minor_text_color}>
+                        {matches.length > 0
+                            ? t('search_match_count', { current: matchIndex + 1, total: matches.length })
+                            : t('search_not_found')}
+                    </Text>
+                    {matches.length > 0 && (
+                        <Button
+                            size="xs"
+                            borderRadius="$full"
+                            bg={mynoteConfig.config.favColor}
+                            onPress={nextMatch}
+                        >
+                            <Text size="sm" color="white" mr="$1">{t('search_next')}</Text>
+                            <ButtonIcon as={ChevronDown} size="xs" color="white" />
+                        </Button>
+                    )}
+                </HStack>
+            )}
             {!edit && (
                 <ScrollView
-                    ref={ref => {
-                        setScrollViewRef(ref);
+                    ref={scrollViewRef}
+                    onLayout={(event: any) => {
+                        setViewportHeight(event.nativeEvent.layout.height);
+                    }}
+                    onContentSizeChange={(_w: number, h: number) => {
+                        setContentHeight(h);
                     }}>
+                    {/* Tapping the empty space below a short note edits at the end of the note. */}
+                    <Pressable minHeight={viewportHeight} onPress={() => enterEditAt(notecontent.length)}>
                     <Box w="100%" width={contentWidth} ml={theme.content_margin / 8} mr={theme.content_margin / 8} alignSelf="center">
-                        {!searchHit ? (
-                            <Text
-                                textAlign="left"
-                                onTextLayout={event => {
-                                    setLines(event.nativeEvent.lines);
-                                }}
-                                onPress={switchToEdit}>
-                                {notecontent}
-                            </Text>
-                        ) : (
-                            <HighlightedText style={{ color: theme.major_text_color }} onPress={switchToEdit} highlights={[new Highlight({
-                                keywords: [searchText],
-                                style: { color: theme.major_text_color, backgroundColor: mynoteConfig.config.favColor, fontWeight: 'bold' },
-                            })]}>
-                                {notecontent}
-                            </HighlightedText>
+                        <Text
+                            textAlign="left"
+                            onTextLayout={event => {
+                                setLines(event.nativeEvent.lines);
+                            }}
+                            onPress={switchToEdit}>
+                            {matches.length > 0 ? renderHighlightedContent() : notecontent}
+                        </Text>
+                        {tapMeasure && (
+                            <Box position="absolute" top={0} left={0} width={100000} opacity={0} pointerEvents="none">
+                                {Array.from({ length: tapMeasure.text.length + 1 }, (_unused, i) => (
+                                    <Text
+                                        key={'tap-prefix-' + i}
+                                        position="absolute"
+                                        top={0}
+                                        left={0}
+                                        numberOfLines={1}
+                                        onLayout={(event: any) => {
+                                            onTapPrefixMeasured(i, event.nativeEvent.layout.width);
+                                        }}>
+                                        {tapMeasure.text.substring(0, i) + MEASURE_SENTINEL}
+                                    </Text>
+                                ))}
+                            </Box>
                         )}
                     </Box>
+                    </Pressable>
                 </ScrollView>
             )}
             <Center justifyContent="flex-start" flex={1}>
